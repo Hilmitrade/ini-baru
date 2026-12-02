@@ -367,7 +367,7 @@ function jeslyPlan(analysis, account) {
     const slPctNotional = slDist / entry;
     const riskBudget = balance * ((maxLossPct || 2) / 100); // loss at SL = fixed % of equity
     let notional = riskBudget / slPctNotional;
-    const marginCap = balance * (marginPct / 100);
+    const marginCap = balance * (marginPct / 100) * 0.95; // keep room for taker fees
     const leverage = Math.max(1, Math.min(maxLeverage, Math.ceil(notional / marginCap)));
     notional = Math.min(notional, marginCap * leverage);
     const margin = notional / leverage;
@@ -395,7 +395,7 @@ function jeslyPlan(analysis, account) {
 
   // SOP mode: fixed SL% of notional, leverage clamped so SL fires before liquidation.
   const safeLev = Math.max(1, Math.min(maxLeverage, Math.floor(98 / slPct)));
-  const margin = balance * (marginPct / 100);
+  const margin = balance * (marginPct / 100) * 0.95; // keep room for taker fees
   const notional = margin * safeLev;
   const qty = notional / entry;
   const slDist = entry * (slPct / 100);
@@ -542,6 +542,13 @@ async function openPosition(decision, plan) {
   const orderSide = side === 'LONG' ? 'BUY' : 'SELL';
   try {
     setAgent('wahid', 'executing', `Mengirim order ${side} ${symbol}`);
+    const fresh = await getAccount(true);
+    if (fresh.error || !(fresh.available > 0)) {
+      pushDecision({ action: 'ORDER-FAILED', symbol, reason: 'Saldo tidak terbaca dari Binance: ' + (fresh.error || 'available = 0') });
+      setAgent('wahid', 'idle', 'Entry dibatalkan: saldo tidak terbaca/0');
+      return;
+    }
+    plan = jeslyPlan(engine.analyses[symbol], { available: fresh.available, balance: fresh.balance });
     const info = await getSymbolInfo(symbol);
     const qty = floorTo(plan.qty, info.qtyPrecision);
     const sl = Number(plan.sl.toFixed(info.pricePrecision));
@@ -561,12 +568,34 @@ async function openPosition(decision, plan) {
     plan.tp = tp;
     await fapiSigned('/fapi/v1/leverage', { symbol, leverage: plan.leverage }, 'POST');
     await fapiSigned('/fapi/v1/marginType', { symbol, marginType: 'ISOLATED' }, 'POST').catch(() => {});
-    const order = await fapiSigned('/fapi/v1/order', {
-      symbol,
-      side: orderSide,
-      type: 'MARKET',
-      quantity: qty,
-    }, 'POST');
+    let order;
+    try {
+      order = await fapiSigned('/fapi/v1/order', {
+        symbol,
+        side: orderSide,
+        type: 'MARKET',
+        quantity: qty,
+      }, 'POST');
+    } catch (e) {
+      if (binanceErrorCode(e.message) === -2019) {
+        const halfQty = floorTo(qty / 2, info.qtyPrecision);
+        if (halfQty >= info.minQty) {
+          pushDecision({ action: 'ADJUST', symbol, reason: 'Margin kurang (-2019) — mencoba ulang dengan ukuran setengah' });
+          plan.qty = halfQty;
+          plan.margin = Number((plan.margin / 2).toFixed(2));
+          order = await fapiSigned('/fapi/v1/order', {
+            symbol,
+            side: orderSide,
+            type: 'MARKET',
+            quantity: halfQty,
+          }, 'POST');
+        } else {
+          throw e;
+        }
+      } else {
+        throw e;
+      }
+    }
 
     // Recompute SL/TP from the REAL fill price to avoid -2021 (would immediately trigger)
     const isLong = side === 'LONG';
