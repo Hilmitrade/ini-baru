@@ -1,0 +1,757 @@
+/*
+ * AI Trader Office - server
+ * Binance USDT-M Futures monitoring + trading team engine.
+ * No external npm dependencies. Node >= 18.
+ *
+ * SECURITY NOTES
+ * - API key/secret are stored only in .data/config.json on this machine (chmod 600).
+ * - Secrets are never returned by the API (masked only) and never logged.
+ * - Live order execution is gated behind /api/arm and is OFF by default.
+ */
+
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const FAPI = 'https://fapi.binance.com';
+const PORT = process.env.PORT || 3000;
+const DATA_DIR = path.join(__dirname, '.data');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+const JOURNAL_FILE = path.join(DATA_DIR, 'journal.json');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+// ---------------------------------------------------------------------------
+// Config persistence
+// ---------------------------------------------------------------------------
+
+const DEFAULT_CONFIG = {
+  apiKey: '',
+  apiSecret: '',
+  armed: false, // live execution gate - OFF by default
+  risk: {
+    marginPct: 100,     // % of available balance used as margin per position (SOP Jesly)
+    slPct: 15,          // stop loss distance, % of position notional (SOP Jesly)
+    rr: 1.5,            // take profit = slPct * rr
+    maxLeverage: 6,     // hard cap; Jesly clamps further so SL fires before liquidation
+    minConfidence: 65,  // Wahid threshold to enter
+  },
+  scan: {
+    symbolsCount: 50,   // universe: top USDT-M pairs by 24h quote volume
+    interval: '5m',     // M5 scalping timeframe
+    tickSec: 30,        // analysis/decision cadence
+  },
+  milestones: {
+    initialTarget: 1000,
+    days: 7,
+    multiplier: 2,
+    startBalance: null,
+    activeTarget: 1000,
+    deadline: null,
+    achieved: [],
+  },
+};
+
+let config = loadConfig();
+let journal = loadJournal();
+
+function loadConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    const merged = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+    deepMerge(merged, raw);
+    return merged;
+  } catch {
+    return JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  }
+}
+
+function loadJournal() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(JOURNAL_FILE, 'utf8'));
+    if (Array.isArray(raw.entries)) return raw;
+  } catch {}
+  return { entries: [] };
+}
+
+function saveJournal() {
+  try {
+    fs.writeFileSync(JOURNAL_FILE, JSON.stringify(journal, null, 2));
+  } catch (e) {
+    console.error('journal save failed:', e.message);
+  }
+}
+
+function saveConfig() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 });
+  } catch (e) {
+    console.error('config save failed:', e.message);
+  }
+}
+
+function deepMerge(target, src) {
+  for (const k of Object.keys(src)) {
+    if (src[k] && typeof src[k] === 'object' && !Array.isArray(src[k]) && target[k]) {
+      deepMerge(target[k], src[k]);
+    } else {
+      target[k] = src[k];
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers
+// ---------------------------------------------------------------------------
+
+function requestJson(url, { method = 'GET', headers = {}, timeoutMs = 10000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const req = https.request(
+      u,
+      { method, headers, timeout: timeoutMs },
+      (res) => {
+        let data = '';
+        res.on('data', (c) => (data += c));
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            try { resolve(JSON.parse(data)); } catch { resolve(data); }
+          } else {
+            reject(new Error(`HTTP ${res.statusCode}: ${String(data).slice(0, 300)}`));
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function fapiPublic(pathname, params = {}) {
+  const qs = new URLSearchParams(params).toString();
+  return requestJson(`${FAPI}${pathname}${qs ? '?' + qs : ''}`);
+}
+
+async function fapiSigned(pathname, params = {}, method = 'GET') {
+  if (!config.apiKey || !config.apiSecret) {
+    throw new Error('API key belum diatur. Buka menu Pengaturan.');
+  }
+  const full = {
+    ...params,
+    timestamp: Date.now(),
+    recvWindow: 10000,
+  };
+  const qs = new URLSearchParams(full).toString();
+  const sig = crypto.createHmac('sha256', config.apiSecret).update(qs).digest('hex');
+  return requestJson(`${FAPI}${pathname}?${qs}&signature=${sig}`, {
+    method,
+    headers: { 'X-MBX-APIKEY': config.apiKey },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Agent state
+// ---------------------------------------------------------------------------
+
+const agents = {
+  ablay: { name: 'Ablay', role: 'Analyzer', status: 'idle', activity: 'Menunggu data market', since: Date.now(), pairsDone: 0 },
+  wahid: { name: 'Wahid', role: 'Executor', status: 'idle', activity: 'Menunggu analisa dari Ablay', since: Date.now() },
+  jesly: { name: 'Jesly', role: 'Risk Manager', status: 'idle', activity: 'Memantau aturan risiko', since: Date.now() },
+  rido: { name: 'Rido', role: 'Journalist', status: 'idle', activity: 'Menyusun laporan', since: Date.now() },
+};
+
+function setAgent(key, status, activity) {
+  const a = agents[key];
+  if (a.status !== status) a.since = Date.now();
+  a.status = status;
+  a.activity = activity || a.activity;
+}
+
+// ---------------------------------------------------------------------------
+// Market data & analysis (Ablay)
+// ---------------------------------------------------------------------------
+
+let tickerCache = { at: 0, data: [] };
+let ipCache = { at: 0, ip: null };
+let balanceCache = { at: 0, data: null };
+let accountError = null;
+
+async function getPublicIp() {
+  if (Date.now() - ipCache.at < 10 * 60 * 1000 && ipCache.ip) return ipCache.ip;
+  try {
+    const r = await requestJson('https://api.ipify.org?format=json');
+    ipCache = { at: Date.now(), ip: r.ip };
+  } catch (e) {
+    try {
+      const r2 = await requestJson('https://ifconfig.me/ip');
+      ipCache = { at: Date.now(), ip: String(r2).trim() };
+    } catch {
+      ipCache = { at: Date.now(), ip: null };
+    }
+  }
+  return ipCache.ip;
+}
+
+async function getTickers() {
+  if (Date.now() - tickerCache.at < 10 * 1000) return tickerCache.data;
+  const all = await fapiPublic('/fapi/v1/ticker/24hr');
+  const usdt = all
+    .filter((t) => t.symbol.endsWith('USDT'))
+    .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+    .slice(0, config.scan.symbolsCount);
+  tickerCache = { at: Date.now(), data: usdt };
+  return usdt;
+}
+
+async function getAccount() {
+  if (Date.now() - balanceCache.at < 15 * 1000 && balanceCache.data) {
+    return { ...balanceCache.data, error: accountError };
+  }
+  try {
+    const balances = await fapiSigned('/fapi/v2/balance');
+    const usdt = balances.find((b) => b.asset === 'USDT');
+    let startBalance = config.milestones.startBalance;
+    if (startBalance == null && usdt) {
+      startBalance = Number(usdt.balance);
+      config.milestones.startBalance = startBalance;
+      if (!config.milestones.deadline) {
+        config.milestones.deadline = Date.now() + config.milestones.days * 24 * 3600 * 1000;
+      }
+      if (!config.milestones.activeTarget) {
+        config.milestones.activeTarget = config.milestones.initialTarget;
+      }
+      saveConfig();
+    }
+    balanceCache = {
+      at: Date.now(),
+      data: {
+        balance: usdt ? Number(usdt.balance) : 0,
+        available: usdt ? Number(usdt.availableBalance) : 0,
+        unrealizedPnl: usdt ? Number(usdt.crossUnPnl) : 0,
+        startBalance,
+      },
+    };
+    accountError = null;
+  } catch (e) {
+    accountError = e.message;
+  }
+  return { ...balanceCache.data, error: accountError };
+}
+
+// --- indicators ------------------------------------------------------------
+
+function ema(values, period) {
+  const k = 2 / (period + 1);
+  let e = values[0];
+  for (let i = 1; i < values.length; i++) e = values[i] * k + e * (1 - k);
+  return e;
+}
+
+function rsi(closes, period = 14) {
+  let gain = 0, loss = 0;
+  for (let i = closes.length - period; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d >= 0) gain += d; else loss -= d;
+  }
+  if (loss === 0) return 100;
+  const rs = gain / loss;
+  return 100 - 100 / (1 + rs);
+}
+
+function atr(candles, period = 14) {
+  const trs = [];
+  for (let i = candles.length - period; i < candles.length; i++) {
+    const c = candles[i];
+    const prev = candles[i - 1];
+    trs.push(Math.max(c[2] - c[3], Math.abs(c[2] - prev[4]), Math.abs(c[3] - prev[4])));
+  }
+  return trs.reduce((a, b) => a + b, 0) / trs.length;
+}
+
+// Analyze one symbol on the configured timeframe. Returns a precision report.
+async function analyzeSymbol(symbol) {
+  const kl = await fapiPublic('/fapi/v1/klines', { symbol, interval: config.scan.interval, limit: 100 });
+  const closes = kl.map((k) => Number(k[4]));
+  const vols = kl.map((k) => Number(k[5]));
+  const price = closes[closes.length - 1];
+
+  const emaFast = ema(closes.slice(-30), 9);
+  const emaSlow = ema(closes.slice(-60), 21);
+  const r = rsi(closes, 14);
+  const a = atr(kl, 14);
+  const volAvg = vols.slice(-20).reduce((x, y) => x + y, 0) / 20;
+  const volNow = vols[vols.length - 1];
+  const momentum = (closes[closes.length - 1] - closes[closes.length - 6]) / closes[closes.length - 6];
+
+  let score = 0;
+  const reasons = [];
+  if (emaFast > emaSlow) { score += 22; reasons.push('EMA9 > EMA21 (bullish)'); }
+  else { score -= 22; reasons.push('EMA9 < EMA21 (bearish)'); }
+  if (momentum > 0.001) { score += 18; reasons.push(`Momentum +${(momentum * 100).toFixed(2)}%`); }
+  else if (momentum < -0.001) { score -= 18; reasons.push(`Momentum ${(momentum * 100).toFixed(2)}%`); }
+  if (r > 55 && r < 75) { score += 15; reasons.push(`RSI ${r.toFixed(1)} (kuat sehat)`); }
+  else if (r < 45 && r > 25) { score -= 15; reasons.push(`RSI ${r.toFixed(1)} (lemah sehat)`); }
+  else if (r >= 75) { score -= 6; reasons.push(`RSI ${r.toFixed(1)} overbought`); }
+  else if (r <= 25) { score += 6, reasons.push(`RSI ${r.toFixed(1)} oversold`); }
+  if (volNow > volAvg * 1.3) { score += 14; reasons.push(`Volume ${(volNow / volAvg).toFixed(1)}x rata-rata`); }
+  const trendStrength = Math.abs(emaFast - emaSlow) / price;
+  if (trendStrength > 0.0015) { score += 12; reasons.push('Trend jelas'); }
+  else { reasons.push('Trend sideways'); }
+
+  const side = score > 0 ? 'LONG' : 'SHORT';
+  const confidence = Math.min(95, Math.max(0, Math.round(50 + Math.abs(score) / 2)));
+  return {
+    symbol,
+    price,
+    side: confidence >= 55 ? side : 'NEUTRAL',
+    confidence,
+    emaFast,
+    emaSlow,
+    rsi: Number(r.toFixed(1)),
+    atr: a,
+    atrPct: Number(((a / price) * 100).toFixed(3)),
+    volumeRatio: Number((volNow / volAvg).toFixed(2)),
+    momentumPct: Number((momentum * 100).toFixed(3)),
+    reasons,
+    at: Date.now(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Jesly - risk / sizing
+// ---------------------------------------------------------------------------
+
+function jeslyPlan(analysis, account) {
+  const { marginPct, slPct, rr, maxLeverage } = config.risk;
+  const balance = account.available || account.balance || 0;
+  // Jesly rule: leverage must be low enough that SL fires before liquidation.
+  // Liquidation sits near 100/lev % adverse move; keep ~2% maintenance buffer.
+  const safeLev = Math.max(1, Math.min(maxLeverage, Math.floor(98 / slPct)));
+  const margin = balance * (marginPct / 100);
+  const notional = margin * safeLev;
+  const qty = notional / analysis.price;
+  const slDist = analysis.price * (slPct / 100);
+  const tpDist = analysis.price * ((slPct * rr) / 100);
+  const entry = analysis.side === 'LONG' ? analysis.price : analysis.price;
+  const sl = analysis.side === 'LONG' ? entry - slDist : entry + slDist;
+  const tp = analysis.side === 'LONG' ? entry + tpDist : entry - tpDist;
+  const lossAtSl = notional * (slPct / 100);
+  const profitAtTp = notional * ((slPct * rr) / 100);
+  return {
+    leverage: safeLev,
+    margin,
+    notional,
+    qty: Number(qty.toFixed(6)),
+    entry,
+    sl: Number(sl.toFixed(analysis.price > 100 ? 1 : 4)),
+    tp: Number(tp.toFixed(analysis.price > 100 ? 1 : 4)),
+    lossAtSl: Number(lossAtSl.toFixed(2)),
+    profitAtTp: Number(profitAtTp.toFixed(2)),
+    lossPctOfEquity: Number(((lossAtSl / balance) * 100).toFixed(1)),
+    compliant: lossAtSl < balance, // never risk more than the account holds
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Engine loop: Ablay -> Wahid -> Jesly -> execute (gated) -> Rido
+// ---------------------------------------------------------------------------
+
+let engine = {
+  running: false,
+  tick: 0,
+  analyses: {},        // symbol -> latest analysis
+  decisions: [],       // Wahid log
+  position: null,      // open position journal entry
+  scanCursor: 0,
+  tradeCount: 0,
+};
+
+const CLOSED_LIMIT = 200;
+
+function pushDecision(d) {
+  engine.decisions.unshift({ at: Date.now(), ...d });
+  engine.decisions = engine.decisions.slice(0, 100);
+}
+
+async function engineTick() {
+  if (engine.running) return;
+  engine.running = true;
+  engine.tick++;
+  try {
+    const tickers = await getTickers();
+    const symbols = tickers.map((t) => t.symbol);
+
+    // --- Ablay: analyze a rotating batch (keep API weight sane) ---
+    setAgent('ablay', 'working', `Menganalisa ${symbols.length} pair di TF ${config.scan.interval}`);
+    const batch = 8;
+    const batchSymbols = [];
+    for (let i = 0; i < Math.min(batch, symbols.length); i++) {
+      batchSymbols.push(symbols[(engine.scanCursor + i) % symbols.length]);
+    }
+    engine.scanCursor = (engine.scanCursor + batch) % Math.max(1, symbols.length);
+
+    let done = 0;
+    await Promise.all(batchSymbols.map(async (s) => {
+      try {
+        engine.analyses[s] = await analyzeSymbol(s);
+        done++;
+        setAgent('ablay', 'working', `Analisa presisi M5: ${done}/${batchSymbols.length} batch (${s} selesai)`);
+      } catch {}
+    }));
+    agents.ablay.pairsDone += done;
+    setAgent('ablay', 'idle', `Batch selesai. Total pair dianalisa: ${agents.ablay.pairsDone}`);
+
+    // --- Wahid: pick best candidate, one-position rule ---
+    setAgent('wahid', 'thinking', 'Mengukur probabilitas hasil analisa Ablay');
+    const ranked = Object.values(engine.analyses)
+      .filter((a) => a.side !== 'NEUTRAL')
+      .sort((a, b) => b.confidence - a.confidence);
+
+    let decision;
+    if (engine.position) {
+      decision = { action: 'HOLD', symbol: engine.position.symbol, reason: 'Aturan 1 entry: posisi masih berjalan, menunggu TP/SL' };
+      setAgent('wahid', 'monitoring', `Memantau entry ${engine.position.symbol} sampai hit TP/SL`);
+    } else {
+      const best = ranked[0];
+      if (!best || best.confidence < config.risk.minConfidence) {
+        decision = { action: 'NO-ENTRY', reason: best ? `Probabilitas tertinggi ${best.confidence}% < ambang ${config.risk.minConfidence}%` : 'Belum ada sinyal layak' };
+        setAgent('wahid', 'idle', 'Tidak ada setup layak. Menunggu analisa berikutnya.');
+      } else {
+        decision = { action: 'ENTRY', symbol: best.symbol, side: best.side, confidence: best.confidence, reason: `Probabilitas ${best.confidence}% melewati ambang` };
+        setAgent('wahid', 'deciding', `Kandidat: ${best.side} ${best.symbol} @ ${best.confidence}%`);
+      }
+    }
+    pushDecision(decision);
+
+    // --- Jesly: risk plan (always computed for display) ---
+    let riskPlan = null;
+    const account = await getAccount();
+    if (decision.action === 'ENTRY' && !engine.position && !account.error) {
+      setAgent('jesly', 'working', `Menghitung leverage & ukuran posisi untuk ${decision.symbol}`);
+      riskPlan = jeslyPlan(engine.analyses[decision.symbol], account);
+      setAgent('jesly', 'idle', `Plan siap: ${riskPlan.leverage}x, SL -${config.risk.slPct}%, TP +${(config.risk.slPct * config.risk.rr).toFixed(1)}%`);
+    } else if (engine.position) {
+      setAgent('jesly', 'monitoring', `Mengawasi risiko posisi ${engine.position.symbol}`);
+    } else {
+      setAgent('jesly', 'idle', 'Semua aturan risiko terpantau, tidak ada pelanggaran');
+    }
+
+    // --- Execute (only when armed) ---
+    if (
+      decision.action === 'ENTRY' &&
+      !engine.position &&
+      config.armed &&
+      riskPlan &&
+      riskPlan.compliant
+    ) {
+      await openPosition(decision, riskPlan);
+    }
+
+    // --- Rido ---
+    setAgent('rido', 'working', 'Memperbarui jurnal, winrate & laporan milestone');
+    updateMilestones(account);
+    setAgent('rido', 'idle', journalSummaryText());
+  } catch (e) {
+    setAgent('rido', 'idle', 'Laporan tertunda: sumber data market bermasalah');
+    console.error('engineTick:', e.message);
+  } finally {
+    engine.running = false;
+  }
+}
+
+function journalSummaryText() {
+  const s = stats();
+  const wl = s.closed ? `${s.wins}W/${s.losses}L` : 'belum ada trade';
+  return `Winrate ${s.winrate}% | ${wl} | P&L $${s.pnl.toFixed(2)} | ${journal.entries.length} transaksi tercatat`;
+}
+
+// --- live order execution (gated) ------------------------------------------
+
+async function openPosition(decision, plan) {
+  const symbol = decision.symbol;
+  const side = decision.side; // LONG -> BUY, SHORT -> SELL
+  const orderSide = side === 'LONG' ? 'BUY' : 'SELL';
+  try {
+    setAgent('wahid', 'executing', `Mengirim order ${side} ${symbol}`);
+    await fapiSigned('/fapi/v1/leverage', { symbol, leverage: plan.leverage }, 'POST');
+    await fapiSigned('/fapi/v1/marginType', { symbol, marginType: 'ISOLATED' }, 'POST').catch(() => {});
+    const order = await fapiSigned('/fapi/v1/order', {
+      symbol,
+      side: orderSide,
+      type: 'MARKET',
+      quantity: plan.qty,
+    }, 'POST');
+
+    const closeSide = orderSide === 'BUY' ? 'SELL' : 'BUY';
+    await fapiSigned('/fapi/v1/order', {
+      symbol, side: closeSide, type: 'STOP_MARKET',
+      stopPrice: plan.sl, closePosition: 'true', workingType: 'MARK_PRICE',
+    }, 'POST').catch((e) => console.error('SL order failed:', e.message));
+    await fapiSigned('/fapi/v1/order', {
+      symbol, side: closeSide, type: 'TAKE_PROFIT_MARKET',
+      stopPrice: plan.tp, closePosition: 'true', workingType: 'MARK_PRICE',
+    }, 'POST').catch((e) => console.error('TP order failed:', e.message));
+
+    const entry = {
+      id: `T${++engine.tradeCount}`,
+      openedAt: Date.now(),
+      symbol,
+      side,
+      qty: plan.qty,
+      leverage: plan.leverage,
+      margin: plan.margin,
+      entryPrice: Number(order.avgPrice) || plan.entry,
+      sl: plan.sl,
+      tp: plan.tp,
+      confidence: decision.confidence,
+      status: 'open',
+    };
+    engine.position = entry;
+    journal.entries.unshift(entry);
+    saveJournal();
+    setAgent('wahid', 'monitoring', `Entry ${side} ${symbol} @ ${entry.entryPrice} (${plan.leverage}x) berjalan`);
+    setAgent('rido', 'working', `Mencatat transaksi ${entry.id}: ${side} ${symbol}`);
+  } catch (e) {
+    setAgent('wahid', 'idle', `Order gagal: ${String(e.message).slice(0, 120)}`);
+    pushDecision({ action: 'ORDER-FAILED', symbol, reason: e.message });
+  }
+}
+
+// --- position monitor -------------------------------------------------------
+
+async function monitorPosition() {
+  const pos = engine.position;
+  if (!pos) return;
+  try {
+    const risks = await fapiSigned('/fapi/v2/positionRisk', { symbol: pos.symbol });
+    const r = risks.find((x) => x.symbol === pos.symbol);
+    const amt = r ? Math.abs(Number(r.positionAmt)) : 0;
+    if (amt === 0) {
+      let pnl = 0;
+      try {
+        const income = await fapiSigned('/fapi/v1/income', { symbol: pos.symbol, incomeType: 'REALIZED_PNL', limit: 20 });
+        const since = income.filter((i) => Number(i.time) >= pos.openedAt);
+        pnl = since.reduce((a, b) => a + Number(b.income), 0);
+      } catch {}
+      pos.status = 'closed';
+      pos.closedAt = Date.now();
+      pos.exitPrice = null;
+      pos.pnl = Number(pnl.toFixed(2));
+      pos.result = pnl >= 0 ? 'WIN' : 'LOSS';
+      pos.closeReason = pnl >= 0 ? 'TP tercapai' : 'SL tersentuh';
+      engine.position = null;
+      saveJournal();
+      setAgent('wahid', 'idle', `Entry selesai: ${pos.result} ($${pos.pnl}) — siap entry berikutnya`);
+      setAgent('rido', 'working', `Melaporkan hasil ${pos.id}: ${pos.result} $${pos.pnl}`);
+    } else {
+      const upnl = Number(r.unRealizedProfit);
+      setAgent('wahid', 'monitoring', `Posisi ${pos.symbol} berjalan | PnL mengambang $${upnl.toFixed(2)}`);
+      setAgent('jesly', 'monitoring', `Risiko ${pos.symbol} terkendali (SL -${config.risk.slPct}% di ${pos.sl})`);
+      setAgent('rido', 'reporting', `Live: ${pos.side} ${pos.symbol} | PnL $${upnl.toFixed(2)}`);
+    }
+  } catch (e) {
+    console.error('monitorPosition:', e.message);
+  }
+}
+
+// --- milestones --------------------------------------------------------------
+
+function stats() {
+  const closed = journal.entries.filter((e) => e.status === 'closed');
+  const wins = closed.filter((e) => e.result === 'WIN').length;
+  const losses = closed.length - wins;
+  const pnl = closed.reduce((a, b) => a + (b.pnl || 0), 0);
+  return {
+    closed: closed.length,
+    wins,
+    losses,
+    winrate: closed.length ? Number(((wins / closed.length) * 100).toFixed(1)) : 0,
+    pnl: Number(pnl.toFixed(2)),
+    open: journal.entries.filter((e) => e.status === 'open').length,
+  };
+}
+
+function updateMilestones(account) {
+  const m = config.milestones;
+  if (m.startBalance == null || !account || account.error) return;
+  const profit = (account.balance || 0) - m.startBalance;
+  if (profit >= m.activeTarget) {
+    m.achieved.push({
+      target: m.activeTarget,
+      reachedAt: Date.now(),
+      profit: Number(profit.toFixed(2)),
+    });
+    m.activeTarget = Number((m.activeTarget * m.multiplier).toFixed(2));
+    m.deadline = Date.now() + m.days * 24 * 3600 * 1000;
+    saveConfig();
+    setAgent('rido', 'working', `MILESTONE ${m.achieved[m.achieved.length - 1].target}$ TERCAPAI! Target baru: $${m.activeTarget}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = '';
+    req.on('data', (c) => (data += c));
+    req.on('end', () => {
+      try { resolve(data ? JSON.parse(data) : {}); } catch { resolve({}); }
+    });
+  });
+}
+
+function maskedKey() {
+  if (!config.apiKey) return null;
+  const k = config.apiKey;
+  return k.slice(0, 4) + '••••••' + k.slice(-4);
+}
+
+async function buildState() {
+  const account = await getAccount();
+  const m = config.milestones;
+  const milestone = {
+    startBalance: m.startBalance,
+    activeTarget: m.activeTarget,
+    deadline: m.deadline,
+    achieved: m.achieved,
+    days: m.days,
+    multiplier: m.multiplier,
+    profitSoFar: m.startBalance != null && !account.error ? Number(((account.balance || 0) - m.startBalance).toFixed(2)) : null,
+    progressPct:
+      m.startBalance != null && !account.error
+        ? Number((Math.max(0, ((account.balance || 0) - m.startBalance) / m.activeTarget) * 100).toFixed(1))
+        : 0,
+  };
+  return {
+    agents,
+    armed: config.armed,
+    risk: config.risk,
+    scan: { ...config.scan },
+    account: account.error ? { error: account.error } : account,
+    ip: await getPublicIp(),
+    apiKeyMasked: maskedKey(),
+    hasKeys: Boolean(config.apiKey && config.apiSecret),
+    analyses: Object.values(engine.analyses)
+      .sort((a, b) => b.confidence - a.confidence)
+      .slice(0, 60),
+    decisions: engine.decisions,
+    position: engine.position,
+    journal: journal.entries.slice(0, 60),
+    stats: stats(),
+    milestone,
+    serverTime: Date.now(),
+  };
+}
+
+async function handleApi(req, res, pathname) {
+  try {
+    if (req.method === 'GET' && pathname === '/api/state') {
+      return sendJson(res, 200, await buildState());
+    }
+    if (req.method === 'GET' && pathname === '/api/ip') {
+      return sendJson(res, 200, { ip: await getPublicIp() });
+    }
+    if (req.method === 'GET' && pathname === '/api/tickers') {
+      const t = await getTickers();
+      return sendJson(res, 200, t.map((x) => ({
+        symbol: x.symbol, lastPrice: x.lastPrice, priceChangePercent: x.priceChangePercent, quoteVolume: x.quoteVolume,
+      })));
+    }
+
+    if (req.method === 'POST' && pathname === '/api/settings') {
+      const body = await readBody(req);
+      if (typeof body.apiKey === 'string' && body.apiKey.trim()) config.apiKey = body.apiKey.trim();
+      if (typeof body.apiSecret === 'string' && body.apiSecret.trim()) config.apiSecret = body.apiSecret.trim();
+      if (typeof body.apiKey === 'string' && body.apiKey.trim() === '') { config.apiKey = ''; config.apiSecret = ''; }
+      if (body.risk) deepMerge(config.risk, body.risk);
+      if (body.scan) deepMerge(config.scan, body.scan);
+      saveConfig();
+      return sendJson(res, 200, { ok: true, apiKeyMasked: maskedKey(), hasKeys: Boolean(config.apiKey && config.apiSecret) });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/arm') {
+      const body = await readBody(req);
+      if (body.armed === true) {
+        if (body.confirmation !== 'AKTIFKAN LIVE TRADING') {
+          return sendJson(res, 400, { ok: false, error: 'Teks konfirmasi tidak cocok.' });
+        }
+        if (!config.apiKey || !config.apiSecret) {
+          return sendJson(res, 400, { ok: false, error: 'Atur API key dulu di menu Pengaturan.' });
+        }
+        config.armed = true;
+        setAgent('wahid', 'idle', 'AUTO-TRADING AKTIF oleh user. Siap mengeksekusi sinyal.');
+      } else {
+        config.armed = false;
+        setAgent('wahid', 'idle', 'AUTO-TRADING dimatikan. Hanya memantau.');
+      }
+      saveConfig();
+      return sendJson(res, 200, { ok: true, armed: config.armed });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/account/test') {
+      const account = await getAccount(true);
+      return sendJson(res, 200, account.error ? { ok: false, error: account.error } : { ok: true, balance: account.balance, available: account.available });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/analyze') {
+      const body = await readBody(req);
+      const symbol = String(body.symbol || 'BTCUSDT').toUpperCase();
+      const a = await analyzeSymbol(symbol);
+      engine.analyses[symbol] = a;
+      return sendJson(res, 200, a);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/journal/reset') {
+      journal = { entries: [] };
+      engine.position = null;
+      engine.tradeCount = 0;
+      saveJournal();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    return sendJson(res, 404, { error: 'not found' });
+  } catch (e) {
+    return sendJson(res, 500, { error: e.message });
+  }
+}
+
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const pathname = url.pathname;
+  if (pathname.startsWith('/api/')) return handleApi(req, res, pathname);
+  let file = pathname === '/' ? '/index.html' : pathname;
+  file = path.join(PUBLIC_DIR, path.normalize(file).replace(/^(\.\.[/\\])+/, ''));
+  if (!file.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end(); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    res.end(data);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+server.listen(PORT, () => {
+  console.log(`AI Trader Office running on http://localhost:${PORT}`);
+  console.log(`Live trading gate: ${config.armed ? 'ARMED' : 'OFF (default)'}`);
+});
+
+setInterval(() => engineTick().catch(() => {}), Math.max(10, config.scan.tickSec) * 1000);
+setInterval(() => monitorPosition().catch(() => {}), 10 * 1000);
+getPublicIp().catch(() => {});
+setTimeout(() => engineTick().catch(() => {}), 3000);

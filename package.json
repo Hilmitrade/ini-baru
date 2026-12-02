@@ -1,0 +1,14 @@
+{
+  "name": "trader-office",
+  "version": "1.0.0",
+  "description": "AI Trader Office - real-time monitoring dashboard for an AI trading team on Binance USDT-M Futures",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
