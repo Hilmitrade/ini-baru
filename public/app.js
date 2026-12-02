@@ -169,9 +169,11 @@
       return;
     }
     box.className = 'open-position';
+    const shield = `SL ${pos.slConfirmed ? '✓ terpasang' : '⚠ dipasang ulang'} · TP ${pos.tpConfirmed ? '✓ terpasang' : '⚠ dipasang ulang'}`;
     box.innerHTML = `<b>${pos.side} ${pos.symbol}</b> · ${pos.leverage}x · entry ${fmt(pos.entryPrice, pos.entryPrice > 100 ? 1 : 4)}
       <br>SL <span class="pnl-neg">${fmt(pos.sl, pos.sl > 100 ? 1 : 4)}</span> · TP <span class="pnl-pos">${fmt(pos.tp, pos.tp > 100 ? 1 : 4)}</span>
-      · conf ${pos.confidence}% · <b>${pos.id}</b>`;
+      · conf ${pos.confidence}% · <b>${pos.id}</b>
+      <br><small>🛡 ${shield} (order kondisional di Binance)</small>`;
   }
 
   function updateRisk(risk, stats, position) {

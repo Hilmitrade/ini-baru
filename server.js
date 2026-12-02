@@ -578,7 +578,9 @@ async function openPosition(decision, plan) {
       stopPrice: tp, closePosition: 'true', workingType: 'MARK_PRICE',
     }, 'POST').catch((e) => { console.error('TP order failed:', e.message); return null; });
     if (!slRes || !tpRes) {
-      pushDecision({ action: 'ORDER-FAILED', symbol, reason: 'Order pelindung SL/TP sebagian gagal — posisi mungkin tidak terlindungi penuh' });
+      pushDecision({ action: 'ORDER-FAILED', symbol, reason: 'Order pelindung SL/TP sebagian gagal — akan dicoba dipasang ulang otomatis' });
+    } else {
+      setAgent('jesly', 'monitoring', `Pelindung ${symbol} terpasang: SL ${sl} & TP ${tp} terkonfirmasi Binance`);
     }
 
     const entry = {
@@ -594,6 +596,10 @@ async function openPosition(decision, plan) {
       tp: plan.tp,
       confidence: decision.confidence,
       status: 'open',
+      slOrderId: slRes ? slRes.orderId : null,
+      tpOrderId: tpRes ? tpRes.orderId : null,
+      slConfirmed: Boolean(slRes),
+      tpConfirmed: Boolean(tpRes),
     };
     engine.position = entry;
     journal.entries.unshift(entry);
@@ -607,6 +613,54 @@ async function openPosition(decision, plan) {
 }
 
 // --- position monitor -------------------------------------------------------
+
+// Re-place SL/TP if they are missing from open orders (self-healing)
+async function ensureProtectiveOrders(pos) {
+  try {
+    const open = await fapiSigned('/fapi/v1/openOrders', { symbol: pos.symbol });
+    const hasSL = open.some((o) => o.type === 'STOP_MARKET' && String(o.closePosition) === 'true');
+    const hasTP = open.some((o) => o.type === 'TAKE_PROFIT_MARKET' && String(o.closePosition) === 'true');
+    if (hasSL && hasTP) {
+      pos.slConfirmed = true;
+      pos.tpConfirmed = true;
+      return;
+    }
+    const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
+    if (!hasSL && (pos.slRetries || 0) < 3) {
+      pos.slRetries = (pos.slRetries || 0) + 1;
+      const r = await fapiSigned('/fapi/v1/order', {
+        symbol: pos.symbol, side: closeSide, type: 'STOP_MARKET',
+        stopPrice: pos.sl, closePosition: 'true', workingType: 'MARK_PRICE',
+      }, 'POST').catch((e) => {
+        pushDecision({ action: 'ORDER-FAILED', symbol: pos.symbol, reason: `SL gagal dipasang ulang: ${String(e.message).slice(0, 140)}` });
+        return null;
+      });
+      if (r) {
+        pos.slOrderId = r.orderId;
+        pos.slConfirmed = true;
+        setAgent('jesly', 'working', `SL ${pos.symbol} dipasang ulang @ ${pos.sl} (percobaan ${pos.slRetries})`);
+      }
+    }
+    if (!hasTP && (pos.tpRetries || 0) < 3) {
+      pos.tpRetries = (pos.tpRetries || 0) + 1;
+      const r = await fapiSigned('/fapi/v1/order', {
+        symbol: pos.symbol, side: closeSide, type: 'TAKE_PROFIT_MARKET',
+        stopPrice: pos.tp, closePosition: 'true', workingType: 'MARK_PRICE',
+      }, 'POST').catch((e) => {
+        pushDecision({ action: 'ORDER-FAILED', symbol: pos.symbol, reason: `TP gagal dipasang ulang: ${String(e.message).slice(0, 140)}` });
+        return null;
+      });
+      if (r) {
+        pos.tpOrderId = r.orderId;
+        pos.tpConfirmed = true;
+        setAgent('jesly', 'working', `TP ${pos.symbol} dipasang ulang @ ${pos.tp} (percobaan ${pos.tpRetries})`);
+      }
+    }
+    if (!hasSL || !hasTP) saveJournal();
+  } catch (e) {
+    console.error('ensureProtectiveOrders:', e.message);
+  }
+}
 
 async function monitorPosition() {
   const pos = engine.position;
@@ -646,8 +700,9 @@ async function monitorPosition() {
       setAgent('rido', 'working', `Melaporkan hasil ${pos.id}: ${pos.result} $${pos.pnl}`);
     } else {
       const upnl = Number(r.unRealizedProfit);
+      await ensureProtectiveOrders(pos);
       setAgent('wahid', 'monitoring', `Posisi ${pos.symbol} berjalan | PnL mengambang $${upnl.toFixed(2)}`);
-      setAgent('jesly', 'monitoring', `Risiko ${pos.symbol} terkendali (SL -${config.risk.slPct}% di ${pos.sl})`);
+      setAgent('jesly', 'monitoring', `Risiko ${pos.symbol}: SL ${pos.slConfirmed ? '✓ terpasang' : '… dipasang ulang'} | TP ${pos.tpConfirmed ? '✓ terpasang' : '… dipasang ulang'}`);
       setAgent('rido', 'reporting', `Live: ${pos.side} ${pos.symbol} | PnL $${upnl.toFixed(2)}`);
     }
   } catch (e) {
