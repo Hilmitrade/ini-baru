@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AI Trader Office — Tim AI Trading</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-logo">🏢</span>
+    <div>
+      <h1>AI Trader Office</h1>
+      <p class="brand-sub">Binance USDT-M Futures · TF M5 · Tim AI</p>
+    </div>
+  </div>
+  <div class="topbar-stats">
+    <div class="stat">
+      <span class="stat-label">Saldo</span>
+      <span class="stat-value" id="stat-balance">—</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">PnL Milestone</span>
+      <span class="stat-value" id="stat-pnl">—</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Winrate</span>
+      <span class="stat-value" id="stat-winrate">—</span>
+    </div>
+    <div class="stat">
+      <span class="stat-label">Posisi</span>
+      <span class="stat-value" id="stat-position">—</span>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <div class="conn" id="conn-badge"><span class="dot"></span> Menghubungkan…</div>
+    <button class="btn btn-arm" id="btn-arm">⚪ AUTO OFF</button>
+    <button class="btn btn-ghost" id="btn-settings">⚙ Pengaturan</button>
+  </div>
+</header>
+
+<main>
+  <!-- ======================= OFFICE SCENE ======================= -->
+  <section class="office-wrap">
+    <div class="office">
+      <div class="ceiling-light l1"></div>
+      <div class="ceiling-light l2"></div>
+      <div class="wall">
+        <div class="window w1">
+          <div class="sky">
+            <div class="sun"></div>
+            <div class="cloud c1"></div>
+            <div class="cloud c2"></div>
+            <div class="skyline">
+              <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            </div>
+          </div>
+          <div class="mullion v"></div>
+          <div class="mullion h"></div>
+        </div>
+        <div class="window w2">
+          <div class="sky">
+            <div class="sun"></div>
+            <div class="cloud c1"></div>
+            <div class="skyline">
+              <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            </div>
+          </div>
+          <div class="mullion v"></div>
+          <div class="mullion h"></div>
+        </div>
+        <div class="wall-clock" id="wall-clock">--:--:--</div>
+        <div class="poster">
+          <span>MILESTONE</span>
+          <b id="poster-target">$1.000</b>
+          <em>7 hari · ×2</em>
+        </div>
+        <div class="plant p1"><div class="leaves"></div><div class="pot"></div></div>
+        <div class="plant p2"><div class="leaves"></div><div class="pot"></div></div>
+      </div>
+      <div class="floor"></div>
+      <div class="sunbeam sb1"></div>
+      <div class="sunbeam sb2"></div>
+
+      <div class="desks">
+        <!-- desk stations are rendered by app.js -->
+      </div>
+    </div>
+
+    <div class="office-caption" id="office-caption">Kantor terbuka — semua agent standby.</div>
+  </section>
+
+  <!-- ======================= PANELS ======================= -->
+  <section class="panels">
+    <div class="panel panel-ablay">
+      <h2><span class="avatar a-ablay">AB</span> Ablay · Analyzer <span class="pill" id="pill-ablay">idle</span></h2>
+      <p class="agent-activity" id="act-ablay">—</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Pair</th><th>Harga</th><th>Arah</th><th>Prob.</th><th>RSI</th><th>Vol</th><th>ATR%</th></tr></thead>
+          <tbody id="tbl-analysis"><tr><td colspan="7" class="empty">Mengambil data market…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel panel-wahid">
+      <h2><span class="avatar a-wahid">WH</span> Wahid · Executor <span class="pill" id="pill-wahid">idle</span></h2>
+      <p class="agent-activity" id="act-wahid">—</p>
+      <div class="open-position" id="open-position"></div>
+      <div class="feed" id="feed-decisions"><div class="feed-item">Menunggu analisa pertama…</div></div>
+    </div>
+
+    <div class="panel panel-jesly">
+      <h2><span class="avatar a-jesly">JS</span> Jesly · Risk Manager <span class="pill" id="pill-jesly">idle</span></h2>
+      <p class="agent-activity" id="act-jesly">—</p>
+      <div class="risk-rules" id="risk-rules"></div>
+    </div>
+
+    <div class="panel panel-rido">
+      <h2><span class="avatar a-rido">RD</span> Rido · Jurnalis <span class="pill" id="pill-rido">idle</span></h2>
+      <p class="agent-activity" id="act-rido">—</p>
+      <div class="milestone">
+        <div class="ms-head">
+          <span>Target aktif: <b id="ms-target">$1.000</b></span>
+          <span id="ms-progress">0%</span>
+        </div>
+        <div class="ms-bar"><div class="ms-fill" id="ms-fill"></div></div>
+        <div class="ms-foot">
+          <span id="ms-profit">Profit: $0.00</span>
+          <span id="ms-deadline">—</span>
+        </div>
+        <div class="ms-achieved" id="ms-achieved"></div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>ID</th><th>Pair</th><th>Arah</th><th>Lev</th><th>Entry</th><th>SL/TP</th><th>PnL</th><th>Status</th></tr></thead>
+          <tbody id="tbl-journal"><tr><td colspan="8" class="empty">Belum ada transaksi.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ======================= SETTINGS MODAL ======================= -->
+<div class="modal-backdrop hidden" id="modal-settings">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>⚙ Pengaturan</h2>
+      <button class="btn btn-ghost" id="btn-close-settings">✕</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="card">
+        <h3>1 · Akun Trading (Binance API)</h3>
+        <p class="hint">Kunci disimpan hanya di server ini (<code>.data/config.json</code>), tidak pernah dikirim ke mana pun. Pastikan izin <b>Futures</b> aktif dan <b>Withdrawal nonaktif</b> di Binance API Management.</p>
+        <label>API Key</label>
+        <input type="text" id="in-apikey" placeholder="tempel API key" autocomplete="off" spellcheck="false" />
+        <label>API Secret</label>
+        <input type="password" id="in-apisecret" placeholder="tempel API secret" autocomplete="off" spellcheck="false" />
+        <div class="row-inline">
+          <button class="btn btn-primary" id="btn-save-keys">Simpan Kunci</button>
+          <span id="keys-status" class="status-text"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>2 · IP Address Aplikasi</h3>
+        <p class="hint">Daftarkan IP ini di <b>Binance → API Management → IP Restriction</b> agar kunci Anda diizinkan.</p>
+        <div class="ip-box">
+          <span class="ip-label">IP Publik</span>
+          <span class="ip-value" id="ip-value">memuat…</span>
+          <button class="btn btn-ghost" id="btn-copy-ip">Copy</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>3 · SOP Risiko (Jesly)</h3>
+        <div class="grid2">
+          <div><label>Margin per posisi (%)</label><input type="number" id="in-margin" min="1" max="100" /></div>
+          <div><label>Stop Loss (%) dari notional</label><input type="number" id="in-sl" min="1" max="50" step="0.5" /></div>
+          <div><label>Risk:Reward TP (× SL)</label><input type="number" id="in-rr" min="0.5" max="5" step="0.1" /></div>
+          <div><label>Leverage maksimum</label><input type="number" id="in-lev" min="1" max="20" /></div>
+          <div><label>Ambang probabilitas entry (%)</label><input type="number" id="in-conf" min="50" max="95" /></div>
+          <div><label>Jumlah pair dipantau</label><input type="number" id="in-symbols" min="5" max="100" /></div>
+        </div>
+        <p class="hint warning" id="risk-warning"></p>
+        <div class="row-inline">
+          <button class="btn btn-primary" id="btn-save-risk">Simpan SOP</button>
+          <button class="btn btn-danger-ghost" id="btn-reset-journal">Reset Jurnal</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= ARM CONFIRM MODAL ======================= -->
+<div class="modal-backdrop hidden" id="modal-arm">
+  <div class="modal modal-small">
+    <div class="modal-head">
+      <h2>⚠ Aktifkan Auto-Trading Live?</h2>
+    </div>
+    <div class="modal-body">
+      <p class="hint">Order <b>uang nyata</b> akan dieksekusi otomatis oleh Wahid pada pasar <b>USDT-M Futures</b> sesuai SOP Jesly (<span id="arm-sop"></span>). Tidak ada simulasi. Profit tidak dijamin; SL 15% dengan margin besar berisiko kehilangan sebagian besar saldo.</p>
+      <label>Ketik <b>AKTIFKAN LIVE TRADING</b> untuk konfirmasi</label>
+      <input type="text" id="in-arm-confirm" autocomplete="off" spellcheck="false" />
+      <div class="row-inline">
+        <button class="btn btn-danger" id="btn-arm-confirm">Aktifkan</button>
+        <button class="btn btn-ghost" id="btn-arm-cancel">Batal</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
