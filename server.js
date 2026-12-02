@@ -178,6 +178,31 @@ let tickerCache = { at: 0, data: [] };
 let ipCache = { at: 0, ip: null };
 let balanceCache = { at: 0, data: null };
 let accountError = null;
+let symbolInfoCache = { at: 0, data: {} };
+
+async function getSymbolInfo(symbol) {
+  if (Date.now() - symbolInfoCache.at > 60 * 60 * 1000 || !symbolInfoCache.data[symbol]) {
+    const info = await fapiPublic('/fapi/v1/exchangeInfo');
+    const map = {};
+    for (const s of info.symbols) {
+      const lot = (s.filters || []).find((f) => f.filterType === 'LOT_SIZE') || {};
+      const minNot = (s.filters || []).find((f) => f.filterType === 'MIN_NOTIONAL') || {};
+      map[s.symbol] = {
+        qtyPrecision: s.quantityPrecision != null ? s.quantityPrecision : 3,
+        pricePrecision: s.pricePrecision != null ? s.pricePrecision : 2,
+        minQty: Number(lot.minQty || 0),
+        minNotional: Number(minNot.notional || 0),
+      };
+    }
+    symbolInfoCache = { at: Date.now(), data: map };
+  }
+  return symbolInfoCache.data[symbol] || { qtyPrecision: 3, pricePrecision: 2, minQty: 0, minNotional: 0 };
+}
+
+function floorTo(value, precision) {
+  const f = Math.pow(10, precision);
+  return Math.floor(value * f) / f;
+}
 
 async function getPublicIp() {
   if (Date.now() - ipCache.at < 10 * 60 * 1000 && ipCache.ip) return ipCache.ip;
@@ -476,24 +501,44 @@ async function openPosition(decision, plan) {
   const orderSide = side === 'LONG' ? 'BUY' : 'SELL';
   try {
     setAgent('wahid', 'executing', `Mengirim order ${side} ${symbol}`);
+    const info = await getSymbolInfo(symbol);
+    const qty = floorTo(plan.qty, info.qtyPrecision);
+    const sl = Number(plan.sl.toFixed(info.pricePrecision));
+    const tp = Number(plan.tp.toFixed(info.pricePrecision));
+    if (!qty || qty < info.minQty) {
+      pushDecision({ action: 'ORDER-FAILED', symbol, reason: `Kuantitas ${qty} di bawah minimum ${info.minQty}` });
+      setAgent('wahid', 'idle', `Entry dibatalkan: kuantitas terlalu kecil untuk ${symbol}`);
+      return;
+    }
+    if (qty * plan.entry < info.minNotional) {
+      pushDecision({ action: 'ORDER-FAILED', symbol, reason: `Notional $${(qty * plan.entry).toFixed(2)} di bawah minimum $${info.minNotional}` });
+      setAgent('wahid', 'idle', `Entry dibatalkan: notional di bawah minimum ${symbol}`);
+      return;
+    }
+    plan.qty = qty;
+    plan.sl = sl;
+    plan.tp = tp;
     await fapiSigned('/fapi/v1/leverage', { symbol, leverage: plan.leverage }, 'POST');
     await fapiSigned('/fapi/v1/marginType', { symbol, marginType: 'ISOLATED' }, 'POST').catch(() => {});
     const order = await fapiSigned('/fapi/v1/order', {
       symbol,
       side: orderSide,
       type: 'MARKET',
-      quantity: plan.qty,
+      quantity: qty,
     }, 'POST');
 
     const closeSide = orderSide === 'BUY' ? 'SELL' : 'BUY';
-    await fapiSigned('/fapi/v1/order', {
+    const slRes = await fapiSigned('/fapi/v1/order', {
       symbol, side: closeSide, type: 'STOP_MARKET',
-      stopPrice: plan.sl, closePosition: 'true', workingType: 'MARK_PRICE',
-    }, 'POST').catch((e) => console.error('SL order failed:', e.message));
-    await fapiSigned('/fapi/v1/order', {
+      stopPrice: sl, closePosition: 'true', workingType: 'MARK_PRICE',
+    }, 'POST').catch((e) => { console.error('SL order failed:', e.message); return null; });
+    const tpRes = await fapiSigned('/fapi/v1/order', {
       symbol, side: closeSide, type: 'TAKE_PROFIT_MARKET',
-      stopPrice: plan.tp, closePosition: 'true', workingType: 'MARK_PRICE',
-    }, 'POST').catch((e) => console.error('TP order failed:', e.message));
+      stopPrice: tp, closePosition: 'true', workingType: 'MARK_PRICE',
+    }, 'POST').catch((e) => { console.error('TP order failed:', e.message); return null; });
+    if (!slRes || !tpRes) {
+      pushDecision({ action: 'ORDER-FAILED', symbol, reason: 'Order pelindung SL/TP sebagian gagal — posisi mungkin tidak terlindungi penuh' });
+    }
 
     const entry = {
       id: `T${++engine.tradeCount}`,
