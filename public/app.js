@@ -176,15 +176,22 @@
 
   function updateRisk(risk, stats, position) {
     const el = $('risk-rules');
+    const modeTag = risk.mode === 'scalping'
+      ? `<div class="risk-row"><span>Gaya</span><b>⚡ Scalping M5</b></div>
+         <div class="risk-row"><span>Stop Loss</span><b>${risk.slAtrMult}× ATR (dinamis, maks 1.2%)</b></div>
+         <div class="risk-row"><span>Risiko / trade</span><b>≤ ${risk.maxLossPct}% ekuitas</b></div>
+         <div class="risk-row"><span>Take Profit</span><b>SL × ${risk.rr} (RR)</b></div>
+         <div class="risk-row"><span>Time stop</span><b>${risk.timeStopMin} menit</b></div>`
+      : `<div class="risk-row"><span>Gaya</span><b>🐢 SOP margin ${risk.marginPct}%</b></div>
+         <div class="risk-row"><span>Stop Loss</span><b>-${risk.slPct}% (notional)</b></div>
+         <div class="risk-row"><span>Take Profit</span><b>+${(risk.slPct * risk.rr).toFixed(1)}% (RR ${risk.rr})</b></div>`;
     el.innerHTML = `
-      <div class="risk-row"><span>Margin per posisi</span><b>${risk.marginPct}% dari saldo</b></div>
-      <div class="risk-row"><span>Stop Loss</span><b>-${risk.slPct}% (notional)</b></div>
-      <div class="risk-row"><span>Take Profit</span><b>+${(risk.slPct * risk.rr).toFixed(1)}% (RR ${risk.rr})</b></div>
+      ${modeTag}
       <div class="risk-row"><span>Leverage</span><b>≤ ${risk.maxLeverage}x (dikalikan Jesly)</b></div>
       <div class="risk-row"><span>Aturan 1 entry</span><b>${position ? '🔒 terkunci (' + position.symbol + ')' : '✅ bebas'}</b></div>
       <div class="risk-row"><span>Trade selesai</span><b>${stats.closed} · WR ${stats.winrate}%</b></div>`;
-    $('risk-warning').textContent = risk.slPct >= 15 && risk.marginPct >= 100
-      ? '⚠ SOP ini (margin 100%, SL 15%) berisiko tinggi: satu loss dapat menghapus porsi besar saldo. Jesly membatasi leverage agar SL tercapai sebelum likuidasi.'
+    $('risk-warning').textContent = risk.mode !== 'scalping' && risk.slPct >= 15 && risk.marginPct >= 100
+      ? '⚠ SOP ini (margin 100%, SL 15%) berisiko tinggi dan lambat untuk scalping: satu loss dapat menghapus porsi besar saldo. Pertimbangkan mode Scalping M5.'
       : '';
   }
 
@@ -277,13 +284,19 @@
       updateAccountError(s);
       if (!window.__stateInit) {
         window.__stateInit = true;
+        $('in-mode').value = s.risk.mode || 'scalping';
+        $('in-maxloss').value = s.risk.maxLossPct;
+        $('in-slatr').value = s.risk.slAtrMult;
+        $('in-timestop').value = s.risk.timeStopMin;
         $('in-margin').value = s.risk.marginPct;
         $('in-sl').value = s.risk.slPct;
         $('in-rr').value = s.risk.rr;
         $('in-lev').value = s.risk.maxLeverage;
         $('in-conf').value = s.risk.minConfidence;
         $('in-symbols').value = s.scan.symbolsCount;
-        $('arm-sop').textContent = `margin ${s.risk.marginPct}%, SL ${s.risk.slPct}%, TP ${(s.risk.slPct * s.risk.rr).toFixed(1)}%, lev ≤ ${s.risk.maxLeverage}x`;
+        $('arm-sop').textContent = s.risk.mode === 'scalping'
+          ? `scalping M5, risiko ≤ ${s.risk.maxLossPct}%/trade, SL ${s.risk.slAtrMult}×ATR, RR ${s.risk.rr}, time stop ${s.risk.timeStopMin}m, lev ≤ ${s.risk.maxLeverage}x`
+          : `margin ${s.risk.marginPct}%, SL ${s.risk.slPct}%, TP ${(s.risk.slPct * s.risk.rr).toFixed(1)}%, lev ≤ ${s.risk.maxLeverage}x`;
         if (s.hasKeys) $('keys-status').textContent = 'Kunci tersimpan: ' + (s.apiKeyMasked || '');
         if (s.ip) $('ip-value').textContent = s.ip;
       }
@@ -333,10 +346,14 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           risk: {
+            mode: $('in-mode').value,
+            maxLossPct: Number($('in-maxloss').value) || 2,
+            slAtrMult: Number($('in-slatr').value) || 0.5,
+            timeStopMin: Number($('in-timestop').value) || 45,
             marginPct: Number($('in-margin').value) || 100,
             slPct: Number($('in-sl').value) || 15,
             rr: Number($('in-rr').value) || 1.5,
-            maxLeverage: Number($('in-lev').value) || 6,
+            maxLeverage: Number($('in-lev').value) || 20,
             minConfidence: Number($('in-conf').value) || 65,
           },
           scan: { symbolsCount: Number($('in-symbols').value) || 50 },

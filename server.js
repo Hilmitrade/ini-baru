@@ -31,11 +31,15 @@ const DEFAULT_CONFIG = {
   apiSecret: '',
   armed: false, // live execution gate - OFF by default
   risk: {
-    marginPct: 100,     // % of available balance used as margin per position (SOP Jesly)
-    slPct: 15,          // stop loss distance, % of position notional (SOP Jesly)
-    rr: 1.5,            // take profit = slPct * rr
-    maxLeverage: 6,     // hard cap; Jesly clamps further so SL fires before liquidation
+    mode: 'scalping',   // 'scalping' (SL/TP dinamis ATR, cepat) atau 'sop' (margin 100%, SL 15%)
+    marginPct: 100,     // % of available balance used as margin cap (SOP)
+    slPct: 15,          // [SOP mode] stop loss distance, % of position notional
+    rr: 1.5,            // take profit = SL distance * rr
+    maxLeverage: 20,    // hard cap
     minConfidence: 65,  // Wahid threshold to enter
+    maxLossPct: 2,      // [scalping] max loss per trade, % of equity
+    slAtrMult: 0.5,     // [scalping] SL distance = slAtrMult * ATR (min 0.25% of price)
+    timeStopMin: 45,    // [scalping] close position after N minutes if SL/TP untouched
   },
   scan: {
     symbolsCount: 50,   // universe: top USDT-M pairs by 24h quote volume
@@ -350,33 +354,70 @@ async function analyzeSymbol(symbol) {
 // ---------------------------------------------------------------------------
 
 function jeslyPlan(analysis, account) {
-  const { marginPct, slPct, rr, maxLeverage } = config.risk;
+  const { marginPct, slPct, rr, maxLeverage, mode, maxLossPct, slAtrMult } = config.risk;
   const balance = account.available || account.balance || 0;
-  // Jesly rule: leverage must be low enough that SL fires before liquidation.
-  // Liquidation sits near 100/lev % adverse move; keep ~2% maintenance buffer.
+  const entry = analysis.price;
+
+  if (mode === 'scalping') {
+    // Scalping M5: tight dynamic SL based on volatility (ATR), never wider than 1.2%.
+    const slDist = Math.min(
+      Math.max(analysis.atr * (slAtrMult || 0.5), entry * 0.0025),
+      entry * 0.012
+    );
+    const slPctNotional = slDist / entry;
+    const riskBudget = balance * ((maxLossPct || 2) / 100); // loss at SL = fixed % of equity
+    let notional = riskBudget / slPctNotional;
+    const marginCap = balance * (marginPct / 100);
+    const leverage = Math.max(1, Math.min(maxLeverage, Math.ceil(notional / marginCap)));
+    notional = Math.min(notional, marginCap * leverage);
+    const margin = notional / leverage;
+    const isLong = analysis.side === 'LONG';
+    const sl = isLong ? entry - slDist : entry + slDist;
+    const tpDist = slDist * rr;
+    const tp = isLong ? entry + tpDist : entry - tpDist;
+    const lossAtSl = notional * slPctNotional;
+    return {
+      mode,
+      leverage,
+      margin,
+      notional,
+      qty: Number((notional / entry).toFixed(6)),
+      entry,
+      sl: Number(sl.toFixed(entry > 100 ? 1 : 4)),
+      tp: Number(tp.toFixed(entry > 100 ? 1 : 4)),
+      lossAtSl: Number(lossAtSl.toFixed(2)),
+      profitAtTp: Number((lossAtSl * rr).toFixed(2)),
+      lossPctOfEquity: Number(((lossAtSl / balance) * 100).toFixed(1)),
+      slPctNotional: Number((slPctNotional * 100).toFixed(2)),
+      compliant: balance > 0 && lossAtSl <= balance,
+    };
+  }
+
+  // SOP mode: fixed SL% of notional, leverage clamped so SL fires before liquidation.
   const safeLev = Math.max(1, Math.min(maxLeverage, Math.floor(98 / slPct)));
   const margin = balance * (marginPct / 100);
   const notional = margin * safeLev;
-  const qty = notional / analysis.price;
-  const slDist = analysis.price * (slPct / 100);
-  const tpDist = analysis.price * ((slPct * rr) / 100);
-  const entry = analysis.side === 'LONG' ? analysis.price : analysis.price;
-  const sl = analysis.side === 'LONG' ? entry - slDist : entry + slDist;
-  const tp = analysis.side === 'LONG' ? entry + tpDist : entry - tpDist;
+  const qty = notional / entry;
+  const slDist = entry * (slPct / 100);
+  const tpDist = entry * ((slPct * rr) / 100);
+  const isLong = analysis.side === 'LONG';
+  const sl = isLong ? entry - slDist : entry + slDist;
+  const tp = isLong ? entry + tpDist : entry - tpDist;
   const lossAtSl = notional * (slPct / 100);
-  const profitAtTp = notional * ((slPct * rr) / 100);
   return {
+    mode,
     leverage: safeLev,
     margin,
     notional,
     qty: Number(qty.toFixed(6)),
     entry,
-    sl: Number(sl.toFixed(analysis.price > 100 ? 1 : 4)),
-    tp: Number(tp.toFixed(analysis.price > 100 ? 1 : 4)),
+    sl: Number(sl.toFixed(entry > 100 ? 1 : 4)),
+    tp: Number(tp.toFixed(entry > 100 ? 1 : 4)),
     lossAtSl: Number(lossAtSl.toFixed(2)),
-    profitAtTp: Number(profitAtTp.toFixed(2)),
+    profitAtTp: Number((notional * ((slPct * rr) / 100)).toFixed(2)),
     lossPctOfEquity: Number(((lossAtSl / balance) * 100).toFixed(1)),
-    compliant: lossAtSl < balance, // never risk more than the account holds
+    slPctNotional: slPct,
+    compliant: lossAtSl < balance,
   };
 }
 
@@ -457,7 +498,7 @@ async function engineTick() {
     if (decision.action === 'ENTRY' && !engine.position && !account.error) {
       setAgent('jesly', 'working', `Menghitung leverage & ukuran posisi untuk ${decision.symbol}`);
       riskPlan = jeslyPlan(engine.analyses[decision.symbol], account);
-      setAgent('jesly', 'idle', `Plan siap: ${riskPlan.leverage}x, SL -${config.risk.slPct}%, TP +${(config.risk.slPct * config.risk.rr).toFixed(1)}%`);
+      setAgent('jesly', 'idle', `Plan ${config.risk.mode === 'scalping' ? 'SCALPING' : 'SOP'}: ${riskPlan.leverage}x, SL -${riskPlan.slPctNotional}% (risiko $${riskPlan.lossAtSl}), TP +${((riskPlan.tp - riskPlan.entry) / riskPlan.entry * 100 * (decision.side === 'LONG' ? 1 : -1)).toFixed(2)}%`);
     } else if (engine.position) {
       setAgent('jesly', 'monitoring', `Mengawasi risiko posisi ${engine.position.symbol}`);
     } else {
@@ -571,6 +612,18 @@ async function monitorPosition() {
   const pos = engine.position;
   if (!pos) return;
   try {
+    const tsMin = config.risk.mode === 'scalping' ? (config.risk.timeStopMin || 0) : 0;
+    if (tsMin && Date.now() - pos.openedAt > tsMin * 60 * 1000 && !pos.timeExitSent) {
+      pos.timeExitSent = true;
+      const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
+      await fapiSigned('/fapi/v1/order', {
+        symbol: pos.symbol, side: closeSide, type: 'MARKET', closePosition: 'true',
+      }, 'POST');
+      pos.timeExit = true;
+      setAgent('wahid', 'executing', `Time stop: scalp ${pos.symbol} melebihi ${tsMin} menit, ditutup paksa di market`);
+      setAgent('rido', 'reporting', `Melaporkan time stop ${pos.id} (${pos.symbol})`);
+      return;
+    }
     const risks = await fapiSigned('/fapi/v2/positionRisk', { symbol: pos.symbol });
     const r = risks.find((x) => x.symbol === pos.symbol);
     const amt = r ? Math.abs(Number(r.positionAmt)) : 0;
@@ -586,7 +639,7 @@ async function monitorPosition() {
       pos.exitPrice = null;
       pos.pnl = Number(pnl.toFixed(2));
       pos.result = pnl >= 0 ? 'WIN' : 'LOSS';
-      pos.closeReason = pnl >= 0 ? 'TP tercapai' : 'SL tersentuh';
+      pos.closeReason = pos.timeExit ? 'Time stop' : (pnl >= 0 ? 'TP tercapai' : 'SL tersentuh');
       engine.position = null;
       saveJournal();
       setAgent('wahid', 'idle', `Entry selesai: ${pos.result} ($${pos.pnl}) — siap entry berikutnya`);
