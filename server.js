@@ -568,19 +568,29 @@ async function openPosition(decision, plan) {
       quantity: qty,
     }, 'POST');
 
+    // Recompute SL/TP from the REAL fill price to avoid -2021 (would immediately trigger)
+    const isLong = side === 'LONG';
+    const actualEntry = Number(order.avgPrice) || plan.entry;
+    const slDist = Math.abs(plan.entry - plan.sl);
+    const tpDist = Math.abs(plan.tp - plan.entry);
+    const finalSl = Number((isLong ? actualEntry - slDist : actualEntry + slDist).toFixed(info.pricePrecision));
+    const finalTp = Number((isLong ? actualEntry + tpDist : actualEntry - tpDist).toFixed(info.pricePrecision));
+    plan.sl = finalSl;
+    plan.tp = finalTp;
+
     const closeSide = orderSide === 'BUY' ? 'SELL' : 'BUY';
     const slRes = await fapiSigned('/fapi/v1/order', {
       symbol, side: closeSide, type: 'STOP_MARKET',
-      stopPrice: sl, closePosition: 'true', workingType: 'MARK_PRICE',
+      stopPrice: finalSl, closePosition: 'true', workingType: 'MARK_PRICE',
     }, 'POST').catch((e) => { console.error('SL order failed:', e.message); return null; });
     const tpRes = await fapiSigned('/fapi/v1/order', {
       symbol, side: closeSide, type: 'TAKE_PROFIT_MARKET',
-      stopPrice: tp, closePosition: 'true', workingType: 'MARK_PRICE',
+      stopPrice: finalTp, closePosition: 'true', workingType: 'MARK_PRICE',
     }, 'POST').catch((e) => { console.error('TP order failed:', e.message); return null; });
     if (!slRes || !tpRes) {
       pushDecision({ action: 'ORDER-FAILED', symbol, reason: 'Order pelindung SL/TP sebagian gagal — akan dicoba dipasang ulang otomatis' });
     } else {
-      setAgent('jesly', 'monitoring', `Pelindung ${symbol} terpasang: SL ${sl} & TP ${tp} terkonfirmasi Binance`);
+      setAgent('jesly', 'monitoring', `Pelindung ${symbol} terpasang: SL ${finalSl} & TP ${finalTp} terkonfirmasi Binance`);
     }
 
     const entry = {
@@ -591,7 +601,7 @@ async function openPosition(decision, plan) {
       qty: plan.qty,
       leverage: plan.leverage,
       margin: plan.margin,
-      entryPrice: Number(order.avgPrice) || plan.entry,
+      entryPrice: actualEntry,
       sl: plan.sl,
       tp: plan.tp,
       confidence: decision.confidence,
@@ -615,6 +625,57 @@ async function openPosition(decision, plan) {
 // --- position monitor -------------------------------------------------------
 
 // Re-place SL/TP if they are missing from open orders (self-healing)
+function binanceErrorCode(msg) {
+  const m = /"code":(-?\d+)/.exec(String(msg));
+  return m ? Number(m[1]) : null;
+}
+
+async function currentMarkPrice(symbol) {
+  const r = await fapiPublic('/fapi/v1/premiumIndex', { symbol });
+  return Number(r.markPrice);
+}
+
+async function placeProtective(pos, kind) {
+  const isSL = kind === 'SL';
+  const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
+  const type = isSL ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET';
+  const retriesKey = isSL ? 'slRetries' : 'tpRetries';
+  if ((pos[retriesKey] || 0) >= 3) return null;
+  pos[retriesKey] = (pos[retriesKey] || 0) + 1;
+
+  const info = await getSymbolInfo(pos.symbol);
+  let stopPrice = isSL ? pos.sl : pos.tp;
+  const send = (price) => fapiSigned('/fapi/v1/order', {
+    symbol: pos.symbol, side: closeSide, type,
+    stopPrice: Number(price.toFixed(info.pricePrecision)),
+    closePosition: 'true', workingType: 'MARK_PRICE',
+  }, 'POST');
+
+  let r = await send(stopPrice).catch((e) => ({ __err: e.message }));
+  if (r && r.__err && binanceErrorCode(r.__err) === -2021) {
+    // Level already crossed (price moved past it) - recompute from current mark price, same distance.
+    const mp = await currentMarkPrice(pos.symbol).catch(() => null);
+    if (mp) {
+      const dist = Math.abs((isSL ? pos.entryPrice - pos.sl : pos.tp - pos.entryPrice)) || mp * 0.0025;
+      const retryPrice = isSL
+        ? (pos.side === 'LONG' ? mp - dist : mp + dist)
+        : (pos.side === 'LONG' ? mp + dist : mp - dist);
+      pos[isSL ? 'sl' : 'tp'] = Number(retryPrice.toFixed(info.pricePrecision));
+      setAgent('jesly', 'working', `${kind} ${pos.symbol} dihitung ulang dari mark price ${mp.toFixed(info.pricePrecision)}`);
+      r = await send(pos[isSL ? 'sl' : 'tp']).catch((e) => ({ __err: e.message }));
+    }
+  }
+  if (r && !r.__err) {
+    pos[isSL ? 'slOrderId' : 'tpOrderId'] = r.orderId;
+    pos[isSL ? 'slConfirmed' : 'tpConfirmed'] = true;
+    setAgent('jesly', 'working', `${kind} ${pos.symbol} dipasang @ ${pos[isSL ? 'sl' : 'tp']} (percobaan ${pos[retriesKey]})`);
+    return r;
+  }
+  const errMsg = r && r.__err ? r.__err : 'unknown';
+  pushDecision({ action: 'ORDER-FAILED', symbol: pos.symbol, reason: `${kind} gagal dipasang ulang: ${String(errMsg).slice(0, 140)}` });
+  return null;
+}
+
 async function ensureProtectiveOrders(pos) {
   try {
     const open = await fapiSigned('/fapi/v1/openOrders', { symbol: pos.symbol });
@@ -625,38 +686,10 @@ async function ensureProtectiveOrders(pos) {
       pos.tpConfirmed = true;
       return;
     }
-    const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
-    if (!hasSL && (pos.slRetries || 0) < 3) {
-      pos.slRetries = (pos.slRetries || 0) + 1;
-      const r = await fapiSigned('/fapi/v1/order', {
-        symbol: pos.symbol, side: closeSide, type: 'STOP_MARKET',
-        stopPrice: pos.sl, closePosition: 'true', workingType: 'MARK_PRICE',
-      }, 'POST').catch((e) => {
-        pushDecision({ action: 'ORDER-FAILED', symbol: pos.symbol, reason: `SL gagal dipasang ulang: ${String(e.message).slice(0, 140)}` });
-        return null;
-      });
-      if (r) {
-        pos.slOrderId = r.orderId;
-        pos.slConfirmed = true;
-        setAgent('jesly', 'working', `SL ${pos.symbol} dipasang ulang @ ${pos.sl} (percobaan ${pos.slRetries})`);
-      }
-    }
-    if (!hasTP && (pos.tpRetries || 0) < 3) {
-      pos.tpRetries = (pos.tpRetries || 0) + 1;
-      const r = await fapiSigned('/fapi/v1/order', {
-        symbol: pos.symbol, side: closeSide, type: 'TAKE_PROFIT_MARKET',
-        stopPrice: pos.tp, closePosition: 'true', workingType: 'MARK_PRICE',
-      }, 'POST').catch((e) => {
-        pushDecision({ action: 'ORDER-FAILED', symbol: pos.symbol, reason: `TP gagal dipasang ulang: ${String(e.message).slice(0, 140)}` });
-        return null;
-      });
-      if (r) {
-        pos.tpOrderId = r.orderId;
-        pos.tpConfirmed = true;
-        setAgent('jesly', 'working', `TP ${pos.symbol} dipasang ulang @ ${pos.tp} (percobaan ${pos.tpRetries})`);
-      }
-    }
-    if (!hasSL || !hasTP) saveJournal();
+    let placed = false;
+    if (!hasSL) placed = (await placeProtective(pos, 'SL')) || placed;
+    if (!hasTP) placed = (await placeProtective(pos, 'TP')) || placed;
+    if (placed) saveJournal();
   } catch (e) {
     console.error('ensureProtectiveOrders:', e.message);
   }
